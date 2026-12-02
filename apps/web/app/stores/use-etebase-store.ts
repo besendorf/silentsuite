@@ -8,6 +8,7 @@ import { BILLING_API_URL, ETEBASE_SERVER_URL } from '@/app/lib/config'
 import { normalizeServerUrl } from '@/app/lib/server-url'
 import { canDeleteCollection, canWriteCollection } from '@/app/lib/collection-access'
 import { requestBirthdayReconcile } from '@/app/lib/birthday-calendar/trigger'
+import { noteContactLinkMoveCommitted, requestNoteContactLinkRefresh, resetNoteContactLinks } from '@/app/lib/note-contact-links/trigger'
 import { projectBirthdayMarkers, resetBirthdayMarkers } from '@/app/lib/birthday-calendar/markers'
 import type {
   CollectionAccessLevel,
@@ -262,7 +263,10 @@ async function startSyncEngine(
   const engine = new core.SyncEngine({
     serverUrl,
     pollIntervalMs: 30_000,
-  }, success => recordSyncOutcome(accountEpoch, success ? 'success' : 'sync_failed'))
+  }, success => {
+    recordSyncOutcome(accountEpoch, success ? 'success' : 'sync_failed')
+    requestNoteContactLinkRefresh(accountEpoch)
+  })
 
   try {
     return await trackAndStartSyncEngine(engine, account, collections, accountEpoch, diagnostics)
@@ -4544,6 +4548,13 @@ export const useEtebaseStore = create<EtebaseState & EtebaseActions>((set, get) 
       assertCurrentAccountEpoch(accountEpoch)
       set({ itemCache: newCache, itemTypeMap: newTypeMap, itemCollectionMap: newCollectionMap })
       assertCurrentAccountEpoch(accountEpoch)
+      if (type === 'notes' && !keepSourceUntilQueuedDelete) {
+        noteContactLinkMoveCommitted({
+          epoch: accountEpoch,
+          source: { collectionUid: sourceCollection.uid, itemUid },
+          destination: { collectionUid: targetCollection.uid, itemUid: created.uid },
+        })
+      }
       const revision = core.savedRevisionOf(created)
       if (revision) options?.onSaved?.(revision)
       return created.uid
@@ -4814,6 +4825,7 @@ export const useEtebaseStore = create<EtebaseState & EtebaseActions>((set, get) 
     const leaving = getAccountEpoch()
     const epoch = bumpAccountEpoch()
     resetConnectedCalendars()
+    resetNoteContactLinks()
     resetBirthdayMarkers(leaving)
     void import('@/app/lib/birthday-calendar/session').then(({ resetBirthdayProjection }) => {
       resetBirthdayProjection(leaving)
