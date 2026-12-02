@@ -228,26 +228,31 @@ class WebAppActivityRuntimeTest {
         val sibling = addHostedAccount("channel-sibling")
         launch(account).use { scenario ->
             awaitPage(scenario, START_TITLE)
-            val commitUrl = AtomicReference<String?>()
+            val finished = AtomicReference<(() -> Unit)?>()
             val holding = AtomicBoolean(true)
             scenario.onActivity { activity ->
                 val view = checkNotNull(activity.webViewForTesting)
                 val fixture = SettingsClientFixture(view.webViewClient)
+                val settingsUrl = "$ORIGIN/settings/android/"
+                // Exercise the ready-to-draw fallback even when the early commit callback is missed.
                 fixture.onCommit = { webView, url ->
-                    if (holding.get() && url == "$ORIGIN/settings/android/") commitUrl.set(url)
-                    else fixture.delegate.onPageCommitVisible(webView, url)
+                    if (url != settingsUrl) fixture.delegate.onPageCommitVisible(webView, url)
+                }
+                fixture.onFinish = { webView, url ->
+                    if (holding.get() && url == settingsUrl)
+                        finished.set { fixture.delegate.onPageFinished(webView, url) }
+                    else fixture.delegate.onPageFinished(webView, url)
                 }
                 view.webViewClient = fixture
-                view.loadUrl("$ORIGIN/settings/android/")
+                view.loadUrl(settingsUrl)
             }
             awaitPage(scenario, SETTINGS_TITLE)
-            val url = await("the real commit callback held by the test") { commitUrl.get() }
+            val release = await("the real main-frame finish held by the test") { finished.get() }
             assertEquals("unavailable", settingsCommand(scenario, "setBirthdaysEnabled", """{"enabled":true}""").getString("error"))
             assertFalse(AccountSettings.birthdaysEnabled(manager, account))
-            scenario.onActivity { activity ->
-                val view = checkNotNull(activity.webViewForTesting)
+            scenario.onActivity {
                 holding.set(false)
-                (view.webViewClient as SettingsClientFixture).delegate.onPageCommitVisible(view, url)
+                release()
             }
             awaitSettings(scenario)
             val id = UUID.randomUUID().toString()
@@ -279,16 +284,22 @@ class WebAppActivityRuntimeTest {
         if (refusedByAWebViewWithoutSettingsChannel()) return
         val account = addHostedAccount("channel-main")
         launch(account).use { scenario ->
+            awaitPage(scenario, START_TITLE)
             loadSettings(scenario)
             val settingsUrl = "$ORIGIN/settings/android/"
-            scenario.onActivity {
-                checkNotNull(it.webViewForTesting).loadDataWithBaseURL(settingsUrl,
-                    "<!doctype html><title>unverified document</title>", "text/html", "UTF-8", settingsUrl)
+            val unverifiedUrl = "$settingsUrl?unverified-fixture"
+            scenario.onActivity { activity ->
+                val view = checkNotNull(activity.webViewForTesting)
+                view.webViewClient = SettingsClientFixture(view.webViewClient).apply {
+                    unverifiedDocument = unverifiedUrl
+                }
+                view.loadUrl(unverifiedUrl)
             }
             await("a same-origin document that did not come from APK interception") {
                 true.takeIf { evaluateOrNull(scenario, "document.title") == "unverified document" }
             }
-            assertSettingsWriteRefused(scenario)
+            assertEquals("unavailable",
+                settingsCommand(scenario, "setBirthdaysEnabled", """{"enabled":true}""").getString("error"))
             loadSettings(scenario)
 
             withLoopbackTls { tls, certificate ->
@@ -338,6 +349,7 @@ class WebAppActivityRuntimeTest {
             assertEquals("undefined", evaluate(scenario, "typeof window.silentSuiteAndroidSettings"))
         }
         launch(account).use { scenario ->
+            awaitPage(scenario, START_TITLE)
             loadSettings(scenario)
             scenario.onActivity { activity ->
                 val view = checkNotNull(activity.webViewForTesting)
@@ -388,6 +400,7 @@ class WebAppActivityRuntimeTest {
         val args = """{"enabled":true,"endpoint":{"host":"proxy-settings.invalid","port":4429}}"""
         try {
             launch(account).use { scenario ->
+                awaitPage(scenario, START_TITLE)
                 loadSettings(scenario)
                 assertEquals("invalid", settingsCommand(scenario, "setNativeProxy",
                     """{"enabled":true,"endpoint":{"host":"https://proxy-settings.invalid","port":4429}}""").getString("error"))
@@ -433,6 +446,7 @@ class WebAppActivityRuntimeTest {
         val replies = CopyOnWriteArrayList<String>()
         try {
             launch(account).use { scenario ->
+                awaitPage(scenario, START_TITLE)
                 loadSettings(scenario)
                 val oldView = AtomicReference<WebView>()
                 val opposite = AtomicReference<String>()
@@ -490,6 +504,7 @@ class WebAppActivityRuntimeTest {
         }
         try {
             launch(account).use { scenario ->
+                awaitPage(scenario, START_TITLE)
                 loadSettings(scenario)
                 postSettings(scenario, "recoverDeletedContacts")
                 val recovery = await("the native recovery picker") {
@@ -1395,15 +1410,22 @@ class WebAppActivityRuntimeTest {
     /** Allows only test fixture traffic, then delegates the actual admission and navigation callbacks. */
     private class SettingsClientFixture(val delegate: WebViewClient) : WebViewClient() {
         var onCommit: ((WebView, String) -> Unit)? = null
+        var onFinish: ((WebView, String) -> Unit)? = null
+        @Volatile var unverifiedDocument: String? = null
         var allowFixtureFrame = false
         var redirectFrom: String? = null
         var redirectTo: String? = null
         var redirectCertificate: ByteArray? = null
         var redirectRefused: ((Boolean) -> Unit)? = null
 
-        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-            if (request.isForMainFrame && request.url.toString() == redirectFrom) null
-            else delegate.shouldInterceptRequest(view, request)
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+            val url = request.url.toString()
+            if (request.isForMainFrame && url == unverifiedDocument)
+                return WebResourceResponse("text/html", "utf-8",
+                    "<!doctype html><title>unverified document</title>".byteInputStream())
+            if (request.isForMainFrame && url == redirectFrom) return null
+            return delegate.shouldInterceptRequest(view, request)
+        }
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val url = request.url.toString()
@@ -1432,7 +1454,9 @@ class WebAppActivityRuntimeTest {
             onCommit?.invoke(view, url) ?: delegate.onPageCommitVisible(view, url)
         }
 
-        override fun onPageFinished(view: WebView, url: String) = delegate.onPageFinished(view, url)
+        override fun onPageFinished(view: WebView, url: String) {
+            onFinish?.invoke(view, url) ?: delegate.onPageFinished(view, url)
+        }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) =
             delegate.onReceivedError(view, request, error)
